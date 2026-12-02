@@ -27,12 +27,13 @@ auto-ai-cli 内建命令执行工具（`run_command`、`run_ash_script`）的执
 ## 3. ash 轨调用组装
 
 ```
-ash [--sandbox <cwd 绝对路径>] [--no-network] [--audit <file>] (-c <cmd> | <script.ash> [args...])
+ash [--sandbox <cwd 绝对路径>] [--no-network] [--audit <file>] [--script-engine <autovm|av>] (-c <cmd> | <script.ash> [args...])
 ```
 
 - 沙箱根 = 规范化后的当前工作目录；
 - `--no-network`：工具参数 `no_network:true` 时按次附加（默认不加）；
 - `--audit`：环境变量 `AUTO_AI_ASH_AUDIT` 非空时透传（默认关）；
+- `--script-engine`：环境变量 `AUTO_AI_ASH_SCRIPT_ENGINE` 非空时透传（未设时保持 ash 默认引擎）；
 - 硬超时：默认 120 000 ms，工具参数 `timeout_ms`（1..=600 000）调整；超时
   kill 直属子进程（Windows 下孙进程可能存活，为已知限制）；
 - stdout/stderr 分开捕获，UTF-8 lossy 解码。
@@ -44,7 +45,7 @@ ash [--sandbox <cwd 绝对路径>] [--no-network] [--audit <file>] (-c <cmd> | <
 | 分类 | 判定 | 后续 |
 |---|---|---|
 | `RanOk` | exit == 0 | 正常返回 |
-| `Denied` | exit ≠ 0 且 stderr 含 `Error: security:` 或 `Error: sandbox:` | **不回退**，返回 PAUSED 提示 |
+| `Denied` | exit ≠ 0 且 stderr 含 `Error: security:` / `Error: sandbox:` / `shell.denied:` | **不回退**，返回 PAUSED 提示 |
 | `PreExecFailure` | exit ≠ 0 且 stderr 含 `is not recognized` / `command not found` / `Undefined function:` / `Undefined variable:` / `Undefined command:` / `Parse error` | **回退系统 shell** |
 | `RanFailed` | 其余一切（含 exit=None 进程崩溃、未知 stderr 形态、超时） | **不回退**，返回真实输出 |
 

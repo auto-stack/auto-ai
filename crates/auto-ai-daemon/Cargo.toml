@@ -30,3 +30,6 @@ tokio-util = { version = "0.7", features = ["rt"] }
 [lib]
 name = "auto_ai_daemon"
 path = "src/lib.rs"
+
+[dev-dependencies]
+auto-ai-client = { path = "../auto-ai-client" }

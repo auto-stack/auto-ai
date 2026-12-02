@@ -144,10 +144,12 @@ pub enum Classification {
 }
 
 /// stderr markers for policy denials, as emitted by ash v0.1.0 (verified
-/// 2026-09-11). Note two distinct prefixes: `Error: security:` (capability
-/// switches / deny lists — sometimes doubled) and `Error: sandbox:` (path
-/// confinement).
-const DENIED_MARKERS: &[&str] = &["Error: security:", "Error: sandbox:"];
+/// 2026-09-11) and by the explicit ACE/AV script engine (`--script-engine av`,
+/// verified 2026-12-02, PLAN-984 B-AI). Note three prefixes:
+/// - `Error: security:` (capability switches / deny lists — AutoVM / CLI)
+/// - `Error: sandbox:` (path confinement — AutoVM / CLI)
+/// - `shell.denied:` (host policy denial wrapped in `av.error` by the `av` engine)
+const DENIED_MARKERS: &[&str] = &["Error: security:", "Error: sandbox:", "shell.denied:"];
 
 /// stderr markers proving ash failed *before* executing anything.
 const PRE_EXEC_MARKERS: &[&str] = &[
@@ -284,13 +286,17 @@ pub struct AshOptions {
     pub no_network: bool,
     /// `--audit <file>` destination.
     pub audit_file: Option<PathBuf>,
+    /// Optional `--script-engine <autovm|av>` override (from
+    /// `AUTO_AI_ASH_SCRIPT_ENGINE`; `None` preserves ash's default engine).
+    pub script_engine: Option<String>,
     /// Hard timeout in milliseconds.
     pub timeout_ms: u64,
 }
 
 impl AshOptions {
     /// Options for a normal run_command / run_ash_script invocation:
-    /// sandbox = cwd, audit from `AUTO_AI_ASH_AUDIT` (unset = off).
+    /// sandbox = cwd, audit from `AUTO_AI_ASH_AUDIT` (unset = off),
+    /// script engine from `AUTO_AI_ASH_SCRIPT_ENGINE` (unset = ash default).
     pub fn for_run(no_network: bool, timeout_ms: u64) -> AshOptions {
         AshOptions {
             sandbox_root: std::env::current_dir().ok().map(|mut p| {
@@ -303,6 +309,10 @@ impl AshOptions {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
+            script_engine: std::env::var("AUTO_AI_ASH_SCRIPT_ENGINE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             timeout_ms,
         }
     }
@@ -326,6 +336,9 @@ pub fn ash_invocation(ash: &Path, args: &AshArgs, opts: &AshOptions) -> Command 
     }
     if let Some(audit) = &opts.audit_file {
         c.arg("--audit").arg(audit);
+    }
+    if let Some(engine) = &opts.script_engine {
+        c.arg("--script-engine").arg(engine);
     }
     match args {
         AshArgs::Cmd(s) => {
@@ -571,6 +584,7 @@ mod tests {
             sandbox_root: Some(PathBuf::from("/tmp/proj")),
             no_network: true,
             audit_file: Some(PathBuf::from("/tmp/audit.jsonl")),
+            script_engine: None,
             timeout_ms: 1000,
         };
         let c = ash_invocation(
@@ -650,5 +664,47 @@ mod tests {
         });
         assert!(out.timed_out, "expected a timeout kill");
         assert_eq!(out.classification(), Classification::RanFailed);
+    }
+
+    /// PLAN-984 B-AI: `ash --script-engine av` wraps sandbox and security
+    /// refusals inside `av.error` with a `shell.denied:` marker (without the
+    /// legacy `Error: sandbox:` / `Error: security:` prefix). Both must still
+    /// classify as `Denied` (never falling back), while `shell.failed:` stays
+    /// `RanFailed`.
+    #[test]
+    fn classify_recognizes_av_shell_denied_and_distinguishes_shell_failed() {
+        let sandbox = "Error: script engine 'av': run diagnostic `av.error` (line 1 of the rewritten program): shell.denied: sandbox: /tmp/outside is outside sandbox /tmp/work [rule=sandbox-outside]";
+        assert_eq!(classify(Some(1), sandbox), Classification::Denied);
+
+        let security = "Error: script engine 'av': run diagnostic `av.error` (line 1 of the rewritten program): shell.denied: security: network command 'curl' blocked by --no-network [rule=no-network]";
+        assert_eq!(classify(Some(1), security), Classification::Denied);
+
+        // Negative control: a host execution error is NOT a policy denial and
+        // must not fall back either (RanFailed).
+        let failed = "Error: script engine 'av': run diagnostic `av.error` (line 4 of the rewritten program): shell.failed: program not found";
+        assert_eq!(classify(Some(1), failed), Classification::RanFailed);
+    }
+
+    #[test]
+    fn ash_invocation_passes_script_engine_only_when_set() {
+        let base = AshOptions { timeout_ms: 50, ..Default::default() };
+        let c = ash_invocation(
+            Path::new("ash"),
+            &AshArgs::Script { path: PathBuf::from("s.ash"), args: vec![] },
+            &base,
+        );
+        assert_eq!(invocation_args(&c), vec!["s.ash"]);
+
+        let av = AshOptions {
+            script_engine: Some("av".into()),
+            timeout_ms: 50,
+            ..Default::default()
+        };
+        let c = ash_invocation(
+            Path::new("ash"),
+            &AshArgs::Script { path: PathBuf::from("s.ash"), args: vec!["x".into()] },
+            &av,
+        );
+        assert_eq!(invocation_args(&c), vec!["--script-engine", "av", "s.ash", "x"]);
     }
 }

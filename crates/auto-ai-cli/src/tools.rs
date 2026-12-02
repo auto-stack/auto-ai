@@ -763,4 +763,177 @@ mod run_ash_script_tests {
         assert!(out.content.contains("arg=hello-arg"), "content: {}", out.content);
         let _ = std::fs::remove_file(&script);
     }
+
+    /// PLAN-984 B-AI: explicit `ash --script-engine av` bridge tests.
+    /// These construct `AshOptions` with `script_engine = Some("av")` directly
+    /// (independent of process env) so they verify the real AV candidate
+    /// regardless of what `ScriptEngine::default()` is set to.
+    #[test]
+    fn live_av_script_execution_denial_and_failure_contract() {
+        let Some(info) = crate::shell_exec::ash_available() else {
+            eprintln!("SKIP: no ash discovered in this environment");
+            return;
+        };
+        let work = std::env::temp_dir().join(format!("auto-ai-p984-av-work-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("auto-ai-p984-av-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&work).expect("work dir");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, "p984-secret-sentinel").expect("secret");
+
+        let av_opts = |no_network: bool| crate::shell_exec::AshOptions {
+            sandbox_root: Some(work.canonicalize().unwrap_or_else(|_| work.clone())),
+            no_network,
+            audit_file: None,
+            script_engine: Some("av".into()),
+            timeout_ms: 30_000,
+        };
+
+        // 1. Happy path on explicit `av`: stdout + exit 0 → RanOk.
+        let ok_script = work.join("ok.ash");
+        std::fs::write(&ok_script, "fn main() {\n  print(\"av-bridge-ok\")\n  exit(0)\n}\nmain()\n")
+            .expect("ok script");
+        let mut cmd = crate::shell_exec::ash_invocation(
+            &info.path,
+            &crate::shell_exec::AshArgs::Script { path: ok_script, args: vec![] },
+            &av_opts(false),
+        );
+        cmd.current_dir(&work);
+        let out = crate::shell_exec::run_with_timeout(&mut cmd, 30_000);
+        assert_eq!(out.exit_code, Some(0), "av ok: {out:?}");
+        assert_eq!(out.classification(), crate::shell_exec::Classification::RanOk);
+        assert!(out.stdout.contains("av-bridge-ok"), "stdout: {:?}", out.stdout);
+
+        // 2. Sandbox refusal on explicit `av` → Denied (never fallback), secret unread.
+        let deny_script = work.join("deny.ash");
+        let secret_fwd = secret.display().to_string().replace('\\', "/");
+        std::fs::write(&deny_script, format!("print(system(\"cat {secret_fwd}\"))\n"))
+            .expect("deny script");
+        let mut cmd = crate::shell_exec::ash_invocation(
+            &info.path,
+            &crate::shell_exec::AshArgs::Script { path: deny_script, args: vec![] },
+            &av_opts(false),
+        );
+        cmd.current_dir(&work);
+        let out = crate::shell_exec::run_with_timeout(&mut cmd, 30_000);
+        assert_ne!(out.exit_code, Some(0), "sandbox denial must exit non-zero: {out:?}");
+        assert_eq!(
+            out.classification(),
+            crate::shell_exec::Classification::Denied,
+            "av sandbox refusal must classify as Denied: {out:?}"
+        );
+        assert!(
+            !out.stdout.contains("p984-secret-sentinel"),
+            "secret must never be read: {out:?}"
+        );
+
+        // 3. `--no-network` refusal on explicit `av` → Denied (never fallback).
+        let net_script = work.join("net.ash");
+        std::fs::write(&net_script, "print(system(\"curl -s http://127.0.0.1:1\"))\n")
+            .expect("net script");
+        let mut cmd = crate::shell_exec::ash_invocation(
+            &info.path,
+            &crate::shell_exec::AshArgs::Script { path: net_script, args: vec![] },
+            &av_opts(true),
+        );
+        cmd.current_dir(&work);
+        let out = crate::shell_exec::run_with_timeout(&mut cmd, 30_000);
+        assert_ne!(out.exit_code, Some(0), "no-network denial must exit non-zero: {out:?}");
+        assert_eq!(
+            out.classification(),
+            crate::shell_exec::Classification::Denied,
+            "av no-network refusal must classify as Denied: {out:?}"
+        );
+
+        // 4. Explicit non-zero script exit on `av` → RanFailed (never fallback).
+        let fail_script = work.join("fail.ash");
+        std::fs::write(&fail_script, "print(\"about-to-fail\")\nexit(7)\n")
+            .expect("fail script");
+        let mut cmd = crate::shell_exec::ash_invocation(
+            &info.path,
+            &crate::shell_exec::AshArgs::Script { path: fail_script, args: vec![] },
+            &av_opts(false),
+        );
+        cmd.current_dir(&work);
+        let out = crate::shell_exec::run_with_timeout(&mut cmd, 30_000);
+        assert_eq!(out.exit_code, Some(7), "exit code preserved: {out:?}");
+        assert_eq!(out.classification(), crate::shell_exec::Classification::RanFailed);
+
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// PLAN-984 B-AI: end-to-end `RunAshScript::execute` tool-layer check with
+    /// `AUTO_AI_ASH_SCRIPT_ENGINE=av` (child process so env does not leak to
+    /// sibling tests). Verifies `[exec: ash script]` on success and
+    /// `[exec: ash script (denied)]` + `details["classification"] == "denied"`
+    /// on sandbox refusal with zero fallback and secret unread.
+    #[tokio::test]
+    async fn live_run_ash_script_tool_explicit_av_via_child() {
+        let Some(info) = crate::shell_exec::ash_available() else {
+            eprintln!("SKIP: no ash discovered in this environment");
+            return;
+        };
+        let exe = std::env::current_exe().expect("test binary path");
+        let out = std::process::Command::new(exe)
+            .env("AUTO_AI_ASH_BIN", &info.path)
+            .env("AUTO_AI_ASH_SCRIPT_ENGINE", "av")
+            .env("AUTO_AI_TEST_CHILD_AV", "1")
+            .args([
+                "--exact",
+                "tools::run_ash_script_tests::child_run_ash_script_tool_explicit_av",
+                "--nocapture",
+            ])
+            .output()
+            .expect("re-exec test binary");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "child av tool test failed:\n{text}");
+    }
+
+    #[tokio::test]
+    async fn child_run_ash_script_tool_explicit_av() {
+        if std::env::var("AUTO_AI_TEST_CHILD_AV").is_err() {
+            return;
+        }
+        // 1. Happy path through RunAshScript::execute on explicit `av`.
+        let ok = RunAshScript
+            .execute(&json!({
+                "content": "fn main() {\n  print(\"tool-av-ok\")\n  exit(0)\n}\nmain()\n"
+            }))
+            .await
+            .expect("av tool ok");
+        assert!(ok.content.starts_with("[exec: ash script]\n"), "content: {}", ok.content);
+        assert!(ok.content.contains("tool-av-ok"), "content: {}", ok.content);
+        assert_eq!(ok.details.as_ref().unwrap()["executor"], "ash-script");
+
+        // 2. Sandbox refusal through RunAshScript::execute on explicit `av`.
+        let outside = std::env::temp_dir().join(format!("auto-ai-tool-av-out-{}.txt", std::process::id()));
+        std::fs::write(&outside, "tool-av-secret-sentinel").expect("secret");
+        let outside_fwd = outside.display().to_string().replace('\\', "/");
+        let denied = RunAshScript
+            .execute(&json!({
+                "content": format!("print(system(\"cat {outside_fwd}\"))\n")
+            }))
+            .await
+            .expect("av tool denied returns ToolOutput");
+        let _ = std::fs::remove_file(&outside);
+        assert!(
+            denied.content.starts_with("[exec: ash script (denied)]\n"),
+            "expected denied annotation, got: {}",
+            denied.content
+        );
+        assert_eq!(denied.details.as_ref().unwrap()["classification"], "denied");
+        assert!(!denied.content.contains("fallback"), "must never fall back: {}", denied.content);
+        assert!(
+            !denied.content.contains("tool-av-secret-sentinel"),
+            "secret must not be read: {}",
+            denied.content
+        );
+    }
 }
