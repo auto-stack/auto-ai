@@ -28,7 +28,9 @@ fn probe_ash() -> Option<AshInfo> {
     let path = discover_from(
         &std::env::var("AUTO_AI_ASH_BIN").unwrap_or_default(),
         &std::env::var("PATH").unwrap_or_default(),
-        std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf())),
         std::env::current_dir().ok(),
     )?;
     // Two-step probe: the binary must run at all, and must support the
@@ -66,7 +68,11 @@ fn discover_from(
     let env_bin = env_bin.trim();
     if !env_bin.is_empty() {
         let p = PathBuf::from(env_bin);
-        return if is_executable_file(&p) { Some(p) } else { None };
+        return if is_executable_file(&p) {
+            Some(p)
+        } else {
+            None
+        };
     }
     if let Some(p) = find_on_path(path_var) {
         return Some(p);
@@ -112,8 +118,12 @@ fn find_sibling_ash(start: &Path) -> Option<PathBuf> {
     for ancestor in start.ancestors().take(4) {
         for profile in ["release", "debug"] {
             for name in exe_candidates() {
-                let cand = ancestor.join("auto-shell").join("ash").join("target")
-                    .join(profile).join(name);
+                let cand = ancestor
+                    .join("auto-shell")
+                    .join("ash")
+                    .join("target")
+                    .join(profile)
+                    .join(name);
                 if is_executable_file(&cand) {
                     return Some(cand);
                 }
@@ -144,12 +154,19 @@ pub enum Classification {
 }
 
 /// stderr markers for policy denials, as emitted by ash v0.1.0 (verified
-/// 2026-09-11) and by the explicit ACE/AV script engine (`--script-engine av`,
-/// verified 2026-12-02, PLAN-984 B-AI). Note three prefixes:
-/// - `Error: security:` (capability switches / deny lists — AutoVM / CLI)
-/// - `Error: sandbox:` (path confinement — AutoVM / CLI)
-/// - `shell.denied:` (host policy denial wrapped in `av.error` by the `av` engine)
-const DENIED_MARKERS: &[&str] = &["Error: security:", "Error: sandbox:", "shell.denied:"];
+/// 2026-09-11). Two distinct prefixes: `Error: security:` (capability
+/// switches / deny lists — sometimes doubled) and `Error: sandbox:` (path
+/// confinement).
+const DENIED_MARKERS: &[&str] = &["Error: security:", "Error: sandbox:"];
+
+/// The explicit ACE/AV script engine reports a host policy refusal on a line
+/// of its own: `Error: script engine 'av': … shell.denied: sandbox: …`.
+/// The bare word is not enough — a failing command may legitimately print
+/// `shell.denied:` in its own output — so the whole line must be the engine's
+/// report (verified 2026-12-02, PLAN-984 B-AI).
+fn is_av_denial_line(line: &str) -> bool {
+    line.starts_with("Error: script engine 'av':") && line.contains("shell.denied:")
+}
 
 /// stderr markers proving ash failed *before* executing anything.
 const PRE_EXEC_MARKERS: &[&str] = &[
@@ -169,7 +186,9 @@ pub fn classify(exit_code: Option<i32>, stderr: &str) -> Classification {
         Some(0) => Classification::RanOk,
         None => Classification::RanFailed,
         Some(_) => {
-            if DENIED_MARKERS.iter().any(|m| stderr.contains(m)) {
+            if DENIED_MARKERS.iter().any(|m| stderr.contains(m))
+                || stderr.lines().any(is_av_denial_line)
+            {
                 Classification::Denied
             } else if PRE_EXEC_MARKERS.iter().any(|m| stderr.contains(m)) {
                 Classification::PreExecFailure
@@ -274,7 +293,13 @@ pub fn run_with_timeout(cmd: &mut Command, timeout_ms: u64) -> ExecOutcome {
     };
     let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default()).into_owned();
     let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default()).into_owned();
-    ExecOutcome { exit_code, stdout, stderr, timed_out, spawn_error: None }
+    ExecOutcome {
+        exit_code,
+        stdout,
+        stderr,
+        timed_out,
+        spawn_error: None,
+    }
 }
 
 /// Policy flags + limits for one ash invocation (design §5.2).
@@ -373,8 +398,8 @@ mod tests {
 
     /// Unique temp dir per test (no tempfile dep); caller cleans up.
     fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("auto-ai-shell-exec-{}-{}", tag, std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("auto-ai-shell-exec-{}-{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
         dir
@@ -481,14 +506,20 @@ mod tests {
     #[test]
     fn classify_ran_ok_on_zero_exit() {
         assert_eq!(classify(Some(0), ""), Classification::RanOk);
-        assert_eq!(classify(Some(0), "some warning on stderr"), Classification::RanOk);
+        assert_eq!(
+            classify(Some(0), "some warning on stderr"),
+            Classification::RanOk
+        );
     }
 
     #[test]
     fn classify_denied_policy_rejections() {
         // --read-only blocking a write command (exact capture)
         assert_eq!(
-            classify(Some(1), "Error: security: write command 'rm' blocked by --read-only"),
+            classify(
+                Some(1),
+                "Error: security: write command 'rm' blocked by --read-only"
+            ),
             Classification::Denied
         );
         // --sandbox path confinement (exact capture, \\?\-style paths)
@@ -501,7 +532,10 @@ mod tests {
         );
         // --no-network (note ash doubles the prefix: "security: security:")
         assert_eq!(
-            classify(Some(1), "Error: security: security: network command 'curl' blocked by --no-network"),
+            classify(
+                Some(1),
+                "Error: security: security: network command 'curl' blocked by --no-network"
+            ),
             Classification::Denied
         );
         // --deny name list
@@ -542,11 +576,17 @@ mod tests {
     fn classify_ran_failed_for_unknown_or_real_failures() {
         // A command that genuinely ran and failed (cargo-style error text)
         assert_eq!(
-            classify(Some(101), "error: could not compile `auto-ai-cli` due to 2 previous errors"),
+            classify(
+                Some(101),
+                "error: could not compile `auto-ai-cli` due to 2 previous errors"
+            ),
             Classification::RanFailed
         );
         // Unknown stderr shape → conservative
-        assert_eq!(classify(Some(1), "weird new ash error format"), Classification::RanFailed);
+        assert_eq!(
+            classify(Some(1), "weird new ash error format"),
+            Classification::RanFailed
+        );
         // ash itself crashed before reporting an exit code → conservative
         assert_eq!(classify(None, ""), Classification::RanFailed);
     }
@@ -587,26 +627,28 @@ mod tests {
             script_engine: None,
             timeout_ms: 1000,
         };
-        let c = ash_invocation(
-            Path::new("/bin/ash"),
-            &AshArgs::Cmd("ls -la".into()),
-            &opts,
-        );
+        let c = ash_invocation(Path::new("/bin/ash"), &AshArgs::Cmd("ls -la".into()), &opts);
         let args = invocation_args(&c);
         assert_eq!(
             args,
             vec![
-                "--sandbox", "/tmp/proj",
+                "--sandbox",
+                "/tmp/proj",
                 "--no-network",
-                "--audit", "/tmp/audit.jsonl",
-                "-c", "ls -la",
+                "--audit",
+                "/tmp/audit.jsonl",
+                "-c",
+                "ls -la",
             ]
         );
     }
 
     #[test]
     fn ash_invocation_minimal_and_script_form() {
-        let opts = AshOptions { timeout_ms: 50, ..Default::default() };
+        let opts = AshOptions {
+            timeout_ms: 50,
+            ..Default::default()
+        };
         let c = ash_invocation(Path::new("ash"), &AshArgs::Cmd("true".into()), &opts);
         assert_eq!(invocation_args(&c), vec!["-c", "true"]);
 
@@ -645,8 +687,10 @@ mod tests {
         assert_eq!(out.classification(), Classification::RanFailed);
         // Same stderr without the timeout is (correctly) still a fallback
         // candidate at the pure-classifier level.
-        assert_eq!(classify(Some(1), "make: tool-not-there: command not found"),
-                   Classification::PreExecFailure);
+        assert_eq!(
+            classify(Some(1), "make: tool-not-there: command not found"),
+            Classification::PreExecFailure
+        );
     }
 
     /// Live: real ash honors the timeout (kill + timed_out flag, no fallback).
@@ -658,10 +702,14 @@ mod tests {
         };
         // ping exists on Windows and Unix-ish shells alike; ash delegates it
         // to the OS. 10 pings ≈ 9s, deadline 300ms.
-        let out = execute_via_ash(&info.path, "ping -n 10 127.0.0.1", &AshOptions {
-            timeout_ms: 300,
-            ..Default::default()
-        });
+        let out = execute_via_ash(
+            &info.path,
+            "ping -n 10 127.0.0.1",
+            &AshOptions {
+                timeout_ms: 300,
+                ..Default::default()
+            },
+        );
         assert!(out.timed_out, "expected a timeout kill");
         assert_eq!(out.classification(), Classification::RanFailed);
     }
@@ -683,14 +731,26 @@ mod tests {
         // must not fall back either (RanFailed).
         let failed = "Error: script engine 'av': run diagnostic `av.error` (line 4 of the rewritten program): shell.failed: program not found";
         assert_eq!(classify(Some(1), failed), Classification::RanFailed);
+
+        // Negative control: a command that merely PRINTS the marker in its own
+        // output is an ordinary failure — its real output must not be replaced
+        // by a policy notice.
+        let printed = "running tests\ntest classify_recognizes_shell_denied: FAILED\nassertion left: shell.denied: sandbox:\n[exit: 101]";
+        assert_eq!(classify(Some(101), printed), Classification::RanFailed);
     }
 
     #[test]
     fn ash_invocation_passes_script_engine_only_when_set() {
-        let base = AshOptions { timeout_ms: 50, ..Default::default() };
+        let base = AshOptions {
+            timeout_ms: 50,
+            ..Default::default()
+        };
         let c = ash_invocation(
             Path::new("ash"),
-            &AshArgs::Script { path: PathBuf::from("s.ash"), args: vec![] },
+            &AshArgs::Script {
+                path: PathBuf::from("s.ash"),
+                args: vec![],
+            },
             &base,
         );
         assert_eq!(invocation_args(&c), vec!["s.ash"]);
@@ -702,9 +762,15 @@ mod tests {
         };
         let c = ash_invocation(
             Path::new("ash"),
-            &AshArgs::Script { path: PathBuf::from("s.ash"), args: vec!["x".into()] },
+            &AshArgs::Script {
+                path: PathBuf::from("s.ash"),
+                args: vec!["x".into()],
+            },
             &av,
         );
-        assert_eq!(invocation_args(&c), vec!["--script-engine", "av", "s.ash", "x"]);
+        assert_eq!(
+            invocation_args(&c),
+            vec!["--script-engine", "av", "s.ash", "x"]
+        );
     }
 }

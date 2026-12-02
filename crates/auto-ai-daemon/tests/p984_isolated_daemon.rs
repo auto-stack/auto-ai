@@ -165,6 +165,7 @@ struct IsolatedDaemon {
     child: Child,
     url: String,
     cfg_path: PathBuf,
+    log_path: PathBuf,
 }
 
 impl Drop for IsolatedDaemon {
@@ -172,6 +173,7 @@ impl Drop for IsolatedDaemon {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.cfg_path);
+        let _ = std::fs::remove_file(&self.log_path);
     }
 }
 
@@ -184,6 +186,8 @@ async fn spawn_isolated_daemon(
     let listen = format!("127.0.0.1:{port}");
     let cfg_path =
         std::env::temp_dir().join(format!("p984-aaid-{tag}-{}-{port}.at", std::process::id()));
+    let log_path =
+        std::env::temp_dir().join(format!("p984-aaid-{tag}-{}-{port}.log", std::process::id()));
     let cfg_text = format!(
         "daemon {{\n\
          \tlisten_addr : \"{listen}\"\n\
@@ -207,21 +211,40 @@ async fn spawn_isolated_daemon(
         .arg(&cfg_path)
         .arg("--listen")
         .arg(&listen)
-        // Ensure no production env keys leak into the isolated daemon.
+        .arg("--log-level")
+        .arg("warn")
+        // Nothing of the caller's environment may reach the isolated daemon:
+        // no provider key, no proxy, and no RUST_LOG (it wins over
+        // --log-level and would flood the log).
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("ZHIPU_API_KEY")
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("ANTHROPIC_BASE_URL")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env_remove("RUST_LOG")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        // A file, not a pipe: a pipe nobody reads fills up and blocks the
+        // daemon. The file is read only when start-up fails.
+        .stderr(Stdio::from(
+            std::fs::File::create(&log_path).expect("log file"),
+        ))
         .spawn()
         .expect("spawn isolated aaid binary");
 
     let url = format!("http://{listen}");
-    let daemon = IsolatedDaemon {
+    let mut daemon = IsolatedDaemon {
         child,
         url: url.clone(),
         cfg_path,
+        log_path,
     };
 
     let http = reqwest::Client::new();
@@ -232,10 +255,11 @@ async fn spawn_isolated_daemon(
                 break;
             }
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "isolated aaid failed to become ready at {url}"
-        );
+        if tokio::time::Instant::now() >= deadline {
+            let log = std::fs::read_to_string(&daemon.log_path).unwrap_or_default();
+            let alive = daemon.child.try_wait().ok().flatten().is_none();
+            panic!("isolated aaid failed to become ready at {url} (still running: {alive}); its log:\n{log}");
+        }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     daemon
@@ -290,7 +314,7 @@ async fn isolated_daemon_streams_chunks_and_records_usage() {
 #[tokio::test]
 async fn isolated_daemon_handles_cancellation_and_recovers() {
     let mock_state = MockState::new(0);
-    let (upstream_url, upstream_task) = start_mock_upstream(mock_state).await;
+    let (upstream_url, upstream_task) = start_mock_upstream(mock_state.clone()).await;
     // max_concurrency = 1 proves that cancelling the first stream actually
     // releases its permit so the follow-up request does not stall.
     let daemon = spawn_isolated_daemon("cancel", &upstream_url, 1).await;
@@ -320,9 +344,25 @@ async fn isolated_daemon_handles_cancellation_and_recovers() {
         .expect("channel ok");
     assert_eq!(first_chunk, "partial-");
 
+    assert_eq!(
+        mock_state.in_flight.load(Ordering::SeqCst),
+        1,
+        "the held-open upstream call is in flight"
+    );
+
     // Cancel the in-flight streaming request.
     stream_task.abort();
     let _ = stream_task.await;
+
+    // The daemon drops the upstream call as well as its own permit.
+    let settle = tokio::time::Instant::now() + Duration::from_secs(5);
+    while mock_state.in_flight.load(Ordering::SeqCst) != 0 {
+        assert!(
+            tokio::time::Instant::now() < settle,
+            "the cancelled stream's upstream call was not released"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // Immediately issue a follow-up request to the SAME isolated daemon.
     let client = AiClient::with_url(&daemon.url);

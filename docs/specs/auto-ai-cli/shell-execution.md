@@ -3,7 +3,7 @@
 - 规范 ID：`docs/specs/auto-ai-cli/shell-execution.md`（SD-01，PLAN-033 建立；本仓库首个 module Spec）
 - 实现：`crates/auto-ai-cli/src/shell_exec.rs`、`crates/auto-ai-cli/src/tools.rs`（RunCommand / RunAshScript）
 - 设计依据：`docs/designs/2026-09-11-ash-first-shell-execution-design.md`
-- 状态：随 PLAN-033 进入评审
+- 状态：PLAN-033 评审通过；`--script-engine` 透传与 `av` 拒绝分类随 PLAN-984 B-AI 补入
 
 ## 1. 范围
 
@@ -31,7 +31,8 @@ ash [--sandbox <cwd 绝对路径>] [--no-network] [--audit <file>] [--script-eng
 ```
 
 - 沙箱根 = 规范化后的当前工作目录；
-- `--no-network`：工具参数 `no_network:true` 时按次附加（默认不加）；
+- `--no-network`：仅 `run_command` 的工具参数 `no_network:true` 时按次附加
+  （默认不加；`run_ash_script` 固定不加）；
 - `--audit`：环境变量 `AUTO_AI_ASH_AUDIT` 非空时透传（默认关）；
 - `--script-engine`：环境变量 `AUTO_AI_ASH_SCRIPT_ENGINE` 非空时透传（未设时保持 ash 默认引擎）；
 - 硬超时：默认 120 000 ms，工具参数 `timeout_ms`（1..=600 000）调整；超时
@@ -45,12 +46,15 @@ ash [--sandbox <cwd 绝对路径>] [--no-network] [--audit <file>] [--script-eng
 | 分类 | 判定 | 后续 |
 |---|---|---|
 | `RanOk` | exit == 0 | 正常返回 |
-| `Denied` | exit ≠ 0 且 stderr 含 `Error: security:` / `Error: sandbox:` / `shell.denied:` | **不回退**，返回 PAUSED 提示 |
+| `Denied` | exit ≠ 0 且 stderr 含 `Error: security:` / `Error: sandbox:`，或有一整行以 `Error: script engine 'av':` 开头并含 `shell.denied:` | **不回退**，返回 PAUSED 提示 |
 | `PreExecFailure` | exit ≠ 0 且 stderr 含 `is not recognized` / `command not found` / `Undefined function:` / `Undefined variable:` / `Undefined command:` / `Parse error` | **回退系统 shell** |
 | `RanFailed` | 其余一切（含 exit=None 进程崩溃、未知 stderr 形态、超时） | **不回退**，返回真实输出 |
 
 优先级：`Denied` > `PreExecFailure` > `RanFailed`。stderr 特征以真实样本
-fixture 单测钉死（ash v0.1.0，2026-09-11 实测；ash 改文案时测试即报警）。
+fixture 单测钉死（ash v0.1.0，2026-09-11 实测；`--script-engine av` 的拒绝行
+2026-12-02 实测补入，PLAN-984 B-AI）。`shell.denied:` 只在 `av` 引擎自己的报告行
+里才算拒绝——命令自身输出里出现这个词（如失败的测试打印该字符串）是普通 `RanFailed`，
+其真实输出不得被策略提示取代。
 将来 ash 提供 `agent run` 结构化信封后，分类器数据源替换、接口不变。
 
 ## 5. 回退矩阵（强制行为）
