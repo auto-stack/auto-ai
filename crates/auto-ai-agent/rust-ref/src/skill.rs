@@ -22,6 +22,11 @@ use serde_json::{json, Value};
 use crate::error::ToolError;
 use crate::tool::{Tool, ToolOutput};
 
+/// The repository package used by coding-agent hosts and the legacy Musk installer.
+pub fn auto_plan_skills_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agents/skills")
+}
+
 /// One skill: a name, a trigger description, and the full prompt body.
 #[derive(Clone, Debug)]
 pub struct Skill {

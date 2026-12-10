@@ -43,6 +43,14 @@ aictl status
 # Apps link auto-ai-client and call AiClient::complete()
 ```
 
+## Auto-plan skills
+
+[This repository's skill library](.agents/skills) maintains the seven
+`auto-plan` skills along with their translations, references, and scripts.
+Coding-agent hosts that discover repository skills can load them from this
+checkout. The existing Musk server syncs the same package to the AutoOS user
+skills directory and reads its plan-stage instructions from the same source.
+
 ## Command execution (ash-first)
 
 `auto-ai-cli`'s `run_command` / `run_ash_script` tools execute commands through

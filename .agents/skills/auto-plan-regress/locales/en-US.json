@@ -1,0 +1,4 @@
+{
+  "displayName": "Batch Regression",
+  "brief": "Run the due batch once on the default branch and record results and fix-forward triage"
+}

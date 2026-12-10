@@ -1,0 +1,4 @@
+{
+  "displayName": "合并计划",
+  "brief": "落地已复审的 Plan，发布交付报告与状态更新，归档并清理 worktree"
+}
