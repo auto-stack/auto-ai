@@ -954,10 +954,9 @@ mod run_ash_script_tests {
         );
     }
 
-    /// Live: runtime errors surface ash's error text even though v0.1.0
-    /// exits 0 for them (known gap, warned about in the description).
+    /// Live: the failed AV child reports the bind diagnostic and symbol.
     #[tokio::test]
-    async fn live_script_runtime_error_text_surfaces() {
+    async fn live_av_bind_error_text_surfaces() {
         if skip_if_no_ash() {
             return;
         }
@@ -966,7 +965,9 @@ mod run_ash_script_tests {
             .await
             .expect("execute");
         assert!(
-            out.content.contains("Undefined function"),
+            out.content.contains("source.undefined")
+                && out.content.contains("undefined_fn_xyz")
+                && out.content.contains("[exit: 1]"),
             "error text: {}",
             out.content
         );
